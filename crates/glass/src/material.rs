@@ -76,20 +76,73 @@ impl GlassStyle {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct MapKey {
-    w: u32,
-    h: u32,
-    radius: f32,
-    lens: Lens,
+/// Un mapa por pieza (refracción, brillo, silueta) que depende del ancho, el radio y sus parámetros,
+/// pero NO del alto: en la mitad superior de un rectángulo redondeado cada píxel depende solo de su
+/// distancia al borde de arriba, y en la inferior, al de abajo. Se genera una vez "alto" en la CPU y,
+/// para cualquier alto menor, se copian en la GPU la mitad superior y la inferior: el panel que crece
+/// mientras se escribe no regenera nada en cada cuadro (antes eran ~4 ms de CPU por cuadro).
+struct Tall<K: PartialEq + Copy> {
+    key: K,
+    height: u32,
+    bitmap: ID2D1Bitmap1,
+    /// El último recorte (alto, bitmap).
+    cut: Option<(u32, ID2D1Bitmap1)>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct RimKey {
-    w: u32,
-    h: u32,
-    radius: f32,
-    rim: Rim,
+impl<K: PartialEq + Copy> Tall<K> {
+    /// Mapa de `w × h`. `safe_h`: alto mínimo para el que vale el recorte (las curvas de arriba y de
+    /// abajo no se tocan); por debajo se genera directo. `make(alto)` genera el mapa completo.
+    fn get(
+        slot: &mut Option<Self>,
+        dc: &ID2D1DeviceContext,
+        key: K,
+        (w, h): (u32, u32),
+        safe_h: u32,
+        make: impl Fn(u32) -> Result<ID2D1Bitmap1>,
+    ) -> Result<ID2D1Bitmap1> {
+        if h < safe_h {
+            return make(h);
+        }
+        let reuse = slot.as_ref().is_some_and(|t| t.key == key && t.height >= h);
+        if !reuse {
+            // alto con holgura, para no regenerar con cada fila nueva de resultados
+            let height = h.max(slot.as_ref().filter(|t| t.key == key).map_or(0, |t| t.height)).max(480);
+            *slot = Some(Self { key, height, bitmap: make(height)?, cut: None });
+        }
+        let t = slot.as_mut().unwrap();
+        if t.height == h {
+            return Ok(t.bitmap.clone());
+        }
+        if let Some((ch, b)) = &t.cut {
+            if *ch == h {
+                return Ok(b.clone());
+            }
+        }
+        let top = h / 2;
+        let bottom = h - top;
+        unsafe {
+            let format = t.bitmap.GetPixelFormat();
+            let props = bitmap_props(format.format, format.alphaMode, D2D1_BITMAP_OPTIONS_NONE);
+            let cut = dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)?;
+            cut.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &t.bitmap,
+                Some(&D2D_RECT_U { left: 0, top: 0, right: w, bottom: top }),
+            )?;
+            cut.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: top }),
+                &t.bitmap,
+                Some(&D2D_RECT_U { left: 0, top: t.height - bottom, right: w, bottom: t.height }),
+            )?;
+            t.cut = Some((h, cut.clone()));
+            Ok(cut)
+        }
+    }
+}
+
+/// Alto mínimo para recortar: las bandas curvas de arriba y de abajo (radio, bisel, brillo) no se tocan.
+fn safe_height(band: f32) -> u32 {
+    2 * band.ceil() as u32
 }
 
 pub struct GlassRenderer {
@@ -102,9 +155,9 @@ pub struct GlassRenderer {
     channel: [ID2D1Effect; 3],
     sum: ID2D1Effect,
     shadow: ID2D1Effect,
-    map: Option<(MapKey, ID2D1Bitmap1, f32)>,
-    rim: Option<(RimKey, ID2D1Bitmap1)>,
-    mask: Option<((u32, u32, f32), ID2D1Bitmap1)>,
+    map: Option<Tall<(u32, f32, Lens)>>,
+    rim: Option<Tall<(u32, f32, Rim)>>,
+    mask: Option<Tall<(u32, f32)>>,
 }
 
 impl GlassRenderer {
@@ -300,15 +353,13 @@ impl GlassRenderer {
         dest: D2D_RECT_F,
         style: &GlassStyle,
     ) -> Result<()> {
-        let key = (w, h, radius);
-        if self.mask.as_ref().map(|(k, _)| *k) != Some(key) {
-            let m = lens::coverage_mask(w, h, radius);
+        let mask = Tall::get(&mut self.mask, dc, (w, radius), (w, h), safe_height(radius), |height| {
+            let m = lens::coverage_mask(w, height, radius);
             let pixels: Vec<u32> = m.alpha.iter().map(|a| ((a * 255.0).round() as u32) << 24).collect();
-            self.mask = Some((key, bitmap_bgra(dc, w, h, &pixels)?));
-        }
-        let (_, mask) = self.mask.as_ref().unwrap();
+            bitmap_bgra(dc, w, height, &pixels)
+        })?;
         unsafe {
-            self.shadow.SetInput(0, mask, true);
+            self.shadow.SetInput(0, &mask, true);
             fx::set_f32(&self.shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, style.px(16.0))?;
             fx::set_vec4(&self.shadow, D2D1_SHADOW_PROP_COLOR.0 as u32, [0.0, 0.0, 0.0, style.shadow])?;
             let offset = Vector2 { X: dest.left, Y: dest.top + style.px(8.0) };
@@ -324,38 +375,29 @@ impl GlassRenderer {
     }
 
     fn lens_map(&mut self, dc: &ID2D1DeviceContext, w: u32, h: u32, radius: f32, lens: Lens) -> Result<(ID2D1Bitmap1, f32)> {
-        let key = MapKey { w, h, radius, lens };
-        if let Some((k, b, s)) = &self.map {
-            if *k == key {
-                return Ok((b.clone(), *s));
-            }
-        }
-        let field = lens::displacement_map(w, h, radius, &lens);
-        let bitmap = bitmap_rgba_f32(dc, w, h, &field.rgba)?;
-        self.map = Some((key, bitmap.clone(), field.scale));
-        Ok((bitmap, field.scale))
+        let safe = safe_height(radius.max(lens.bezel));
+        let bitmap = Tall::get(&mut self.map, dc, (w, radius, lens), (w, h), safe, |height| {
+            let field = lens::displacement_map(w, height, radius, &lens);
+            bitmap_rgba_f32(dc, w, height, &field.rgba)
+        })?;
+        Ok((bitmap, lens::encode_scale(&lens)))
     }
 
     fn rim_bitmap(&mut self, dc: &ID2D1DeviceContext, w: u32, h: u32, radius: f32, rim: Rim) -> Result<ID2D1Bitmap1> {
-        let key = RimKey { w, h, radius, rim };
-        if let Some((k, b)) = &self.rim {
-            if *k == key {
-                return Ok(b.clone());
-            }
-        }
-        let m = lens::rim_mask(w, h, radius, &rim);
-        // blanco premultiplicado: (a, a, a, a)
-        let pixels: Vec<u32> = m
-            .alpha
-            .iter()
-            .map(|a| {
-                let v = (a * 255.0).round() as u32;
-                v << 24 | v << 16 | v << 8 | v
-            })
-            .collect();
-        let bitmap = bitmap_bgra(dc, w, h, &pixels)?;
-        self.rim = Some((key, bitmap.clone()));
-        Ok(bitmap)
+        let safe = safe_height(radius.max(rim.glow + 2.0 * rim.px));
+        Tall::get(&mut self.rim, dc, (w, radius, rim), (w, h), safe, |height| {
+            let m = lens::rim_mask(w, height, radius, &rim);
+            // blanco premultiplicado: (a, a, a, a)
+            let pixels: Vec<u32> = m
+                .alpha
+                .iter()
+                .map(|a| {
+                    let v = (a * 255.0).round() as u32;
+                    v << 24 | v << 16 | v << 8 | v
+                })
+                .collect();
+            bitmap_bgra(dc, w, height, &pixels)
+        })
     }
 }
 

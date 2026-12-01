@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -22,6 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -45,7 +46,6 @@ use crate::tray::{self, Tray};
 use crate::ui::{self, Action, Item, Ui, View};
 
 const WM_APP_FRAME: u32 = WM_APP + 1;
-const WM_APP_TICK: u32 = WM_APP + 2;
 const WM_APP_ICON: u32 = WM_APP + 3;
 const WM_APP_APPS: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 5;
@@ -94,6 +94,16 @@ enum Phase {
     Closing(Instant),
 }
 
+/// Qué espera el bucle de mensajes después de cada vuelta.
+enum Wait {
+    /// Nada que hacer: dormir hasta el próximo mensaje.
+    Idle,
+    /// Animación en curso: el próximo retrazo vertical del monitor (si se conoce su salida de video).
+    Vsync(Option<IDXGIOutput>),
+    /// Dibujo pendiente: que la swap chain acepte un cuadro (o un mensaje).
+    Surface(HANDLE),
+}
+
 struct App {
     hwnd: HWND,
     gpu: Gpu,
@@ -117,6 +127,10 @@ struct App {
     panel_h: f32,
     target_h: f32,
     ticking: bool,
+    /// Hay que dibujar al terminar de atender los mensajes pendientes.
+    needs_render: bool,
+    /// El último cuadro no se pudo presentar (compositor ocupado): esperar un refresco antes de reintentar.
+    present_retry: bool,
     last_tick: Instant,
     caret_on: bool,
     high_surrogate: Option<u16>,
@@ -126,9 +140,14 @@ struct App {
     tray: Option<Tray>,
     stats: Stats,
     detector: ChangeDetector,
+    /// Salida de video del monitor donde está abierta (para esperar su retrazo vertical).
+    output: Option<IDXGIOutput>,
     taskbar_created: u32,
     opts: Options,
 }
+
+/// Diagnóstico: cuántas veces el bucle esperó cada cosa (inactivo, retrazo, swap chain).
+static WAITS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -176,11 +195,47 @@ pub fn run(opts: Options) -> Result<()> {
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| app.start());
 
+    // Bucle de mensajes propio. Windows entrega los mensajes "posteados" antes que el teclado, así que
+    // una animación que se encadena con mensajes posteados deja las teclas esperando hasta que termina.
+    // Aquí, antes de cada cuadro de animación se atiende TODO lo pendiente (teclado incluido) y se dibuja
+    // una sola vez lo que haya cambiado.
     let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    'outer: loop {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'outer;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // lo que llegue mientras se espera (teclado incluido) se atiende en la próxima vuelta
+        unsafe {
+            match with_app(|app| app.step()).unwrap_or(Wait::Idle) {
+                Wait::Idle => {
+                    WAITS[0].fetch_add(1, Ordering::Relaxed);
+                    let _ = WaitMessage();
+                }
+                // animación sin dibujo pendiente: al ritmo de la pantalla
+                Wait::Vsync(output) => {
+                    WAITS[1].fetch_add(1, Ordering::Relaxed);
+                    // El retrazo vertical del monitor: un paso por cuadro de pantalla. DwmFlush y el reloj
+                    // del compositor vuelven al instante mientras la app presenta cuadros (la animación
+                    // giraba a ~1000 pasos por segundo).
+                    if output.is_none_or(|o| o.WaitForVBlank().is_err()) {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                // hay que dibujar pero la swap chain todavía no acepta otro cuadro: se espera su aviso
+                // junto con los mensajes, en vez de bloquear dentro de Present
+                Wait::Surface(handle) => {
+                    WAITS[2].fetch_add(1, Ordering::Relaxed);
+                    if MsgWaitForMultipleObjects(Some(&[handle]), false, 100, QS_ALLINPUT) == WAIT_OBJECT_0 {
+                        with_app(|app| app.surface_signaled());
+                    }
+                }
+            }
         }
     }
     APP.with(|a| a.borrow_mut().take());
@@ -355,6 +410,8 @@ impl App {
             panel_h: ui::FIELD_H,
             target_h: ui::FIELD_H,
             ticking: false,
+            needs_render: false,
+            present_retry: false,
             last_tick: Instant::now(),
             caret_on: true,
             high_surrogate: None,
@@ -363,6 +420,7 @@ impl App {
             tray: None,
             stats: Stats::default(),
             detector: ChangeDetector::default(),
+            output: None,
             taskbar_created,
             opts,
         })
@@ -429,6 +487,7 @@ impl App {
         unsafe { GetCursorPos(&mut pt)? };
         let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         let scale = monitor_scale(monitor);
+        self.output = self.gpu.output_for(monitor);
         let dark = self.opts.dark.unwrap_or_else(system_dark_mode);
         self.style = panel_style(dark, scale);
         self.accent = accent_color();
@@ -524,7 +583,13 @@ impl App {
     /// zonas que informa la captura (descarta lo que cambia lejos) y después comparando el contenido
     /// (descarta los cuadros que provoca nuestro propio dibujo; ver `winlight_glass::detect`).
     fn backdrop_changed(&mut self) -> bool {
-        let area = self.glass_screen_rect();
+        // Zona vigilada: la ventana entera (el vidrio en su alto máximo, más la sombra), que no cambia
+        // mientras está abierta. Si dependiera del alto animado del panel, cada paso de la animación
+        // cambiaría la zona, el detector se reiniciaría y siempre respondería "cambió".
+        let mut area = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut area);
+        }
         // el desenfoque y la refracción leen un poco alrededor del vidrio
         let margin = ((self.style.blur * 3.0 + self.style.refraction) * self.style.scale) as i32;
         let Some(backdrop) = self.backdrop.as_mut() else { return false };
@@ -538,22 +603,6 @@ impl App {
         self.detector.changed(&self.gpu, &image, D2D_RECT_F { left, top, right, bottom }).unwrap_or(true)
     }
 
-    /// Rectángulo del vidrio en coordenadas de pantalla.
-    fn glass_screen_rect(&self) -> RECT {
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
-        let s = self.ui.scale();
-        let pad = (ui::SHADOW_PAD * s).round() as i32;
-        RECT {
-            left: wr.left + pad,
-            top: wr.top + pad,
-            right: wr.left + pad + (ui::WIDTH * s).round() as i32,
-            bottom: wr.top + pad + (self.panel_h * s).round() as i32,
-        }
-    }
-
     /// Centro de la animación de escala: el centro del campo de búsqueda.
     fn scale_center(&self) -> (f32, f32) {
         let s = self.ui.scale();
@@ -563,11 +612,47 @@ impl App {
 
     // ---------------------------------------------------------------- animación
 
+    /// La animación avanza desde el bucle de mensajes (ver `run`), un paso por refresco de pantalla.
     fn start_ticking(&mut self) {
         if !self.ticking {
             self.ticking = true;
             self.last_tick = Instant::now();
-            post(self.hwnd.0 as isize, WM_APP_TICK);
+        }
+    }
+
+    /// Pide un dibujo para después de atender los mensajes pendientes: varias teclas seguidas se
+    /// dibujan una sola vez.
+    fn invalidate(&mut self) {
+        self.needs_render = true;
+    }
+
+    fn flush_render(&mut self) {
+        if std::mem::take(&mut self.needs_render) {
+            self.render();
+        }
+    }
+
+    /// Una vuelta del bucle de mensajes (ver `run`), después de atender todo lo pendiente: avanza la
+    /// animación, dibuja si hace falta y dice qué esperar.
+    fn step(&mut self) -> Wait {
+        if self.ticking {
+            self.tick();
+        }
+        self.flush_render();
+        if std::mem::take(&mut self.present_retry) {
+            return Wait::Vsync(self.output.clone());
+        }
+        if self.needs_render {
+            if let Some(h) = self.surface.as_ref().and_then(|s| s.waitable()) {
+                return Wait::Surface(h);
+            }
+        }
+        if self.ticking { Wait::Vsync(self.output.clone()) } else { Wait::Idle }
+    }
+
+    fn surface_signaled(&mut self) {
+        if let Some(s) = self.surface.as_mut() {
+            s.signaled();
         }
     }
 
@@ -600,6 +685,7 @@ impl App {
                 if p >= 1.0 {
                     self.finish_hide();
                     self.ticking = false;
+                    self.needs_render = false;
                     return;
                 }
                 more = true;
@@ -613,15 +699,7 @@ impl App {
             self.render();
             more |= self.panel_h != self.target_h;
         }
-        if more {
-            unsafe {
-                // espera al siguiente cuadro del compositor: una vuelta por refresco de pantalla
-                let _ = DwmFlush();
-            }
-            post(self.hwnd.0 as isize, WM_APP_TICK);
-        } else {
-            self.ticking = false;
-        }
+        self.ticking = more;
     }
 
     // ---------------------------------------------------------------- resultados
@@ -705,10 +783,20 @@ impl App {
 
     // ---------------------------------------------------------------- dibujo
 
+    /// Dibuja ya si la swap chain acepta un cuadro; si no, queda pendiente para el bucle de mensajes.
+    /// Nunca bloquea.
     fn render(&mut self) {
         if !self.visible {
             return;
         }
+        if !self.surface.as_mut().is_some_and(|s| s.ready()) {
+            self.needs_render = true;
+            return;
+        }
+        // este dibujo satisface cualquier pedido pendiente (si no, la animación gastaba el turno de la
+        // swap chain, el pedido quedaba vivo y el bucle lo perseguía ~1000 veces por segundo); si el
+        // compositor no acepta el cuadro, `render_frame` lo vuelve a pedir
+        self.needs_render = false;
         if let Err(e) = self.try_render() {
             log::log(format!("error al dibujar: {e}"));
         }
@@ -742,7 +830,13 @@ impl App {
         self.stats.end_time += surface.last_timing.0;
         self.stats.present_time += surface.last_timing.1;
         self.surface = Some(surface);
-        result
+        if !result? {
+            // el compositor no podía recibir el cuadro: reintentar en el próximo refresco
+            self.stats.retries += 1;
+            self.needs_render = true;
+            self.present_retry = true;
+        }
+        Ok(())
     }
 
     fn draw(&mut self, dc: &ID2D1DeviceContext, icons: &[Option<ID2D1Bitmap1>], with_background: bool) -> Result<()> {
@@ -830,7 +924,7 @@ impl App {
             SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
         self.update_results();
-        self.render();
+        self.invalidate();
     }
 
     fn on_key(&mut self, vk: VIRTUAL_KEY) -> bool {
@@ -848,13 +942,13 @@ impl App {
             VK_RETURN => self.activate(),
             VK_UP => {
                 self.selected = self.selected.saturating_sub(1);
-                self.render();
+                self.invalidate();
             }
             VK_DOWN => {
                 if self.selected + 1 < self.items.len() {
                     self.selected += 1;
                 }
-                self.render();
+                self.invalidate();
             }
             VK_LEFT => {
                 self.field.left(ctrl);
@@ -882,7 +976,7 @@ impl App {
             }
             VK_A if ctrl => {
                 self.field.select_all();
-                self.render();
+                self.invalidate();
             }
             VK_V if ctrl => {
                 if let Some(text) = clipboard_text(self.hwnd) {
@@ -901,7 +995,7 @@ impl App {
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
-        self.render();
+        self.invalidate();
     }
 
     fn on_char(&mut self, unit: u16) {
@@ -951,14 +1045,13 @@ impl App {
             WM_APP_FRAME => {
                 self.stats.frames += 1;
                 self.frame_pending.store(false, Ordering::Release);
-                if self.backdrop_changed() {
+                let t = Instant::now();
+                let changed = self.backdrop_changed();
+                self.stats.frame_time += t.elapsed();
+                if changed {
                     self.stats.relevant += 1;
                     self.render();
                 }
-                done
-            }
-            WM_APP_TICK => {
-                self.tick();
                 done
             }
             WM_APP_ICON => {
@@ -1009,9 +1102,11 @@ impl App {
                 done
             }
             WM_KEYDOWN => {
+                self.stats.input_lag();
                 if self.on_key(VIRTUAL_KEY(wp.0 as u16)) { done } else { None }
             }
             WM_CHAR => {
+                self.stats.input_lag();
                 self.on_char(wp.0 as u16);
                 done
             }
@@ -1084,35 +1179,64 @@ struct Stats {
     frames: u32,
     relevant: u32,
     ticks: u32,
+    keys: u32,
+    retries: u32,
+    lag_ms_sum: u32,
+    lag_ms_max: u32,
     render_time: Duration,
     pull_time: Duration,
     scene_time: Duration,
     end_time: Duration,
     present_time: Duration,
+    frame_time: Duration,
     enabled: bool,
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { since: Instant::now(), renders: 0, frames: 0, relevant: 0, ticks: 0, render_time: Duration::ZERO, pull_time: Duration::ZERO, scene_time: Duration::ZERO, end_time: Duration::ZERO, present_time: Duration::ZERO, enabled: std::env::var_os("WINLIGHT_STATS").is_some() }
+        Self { since: Instant::now(), renders: 0, frames: 0, relevant: 0, ticks: 0, keys: 0, retries: 0, lag_ms_sum: 0, lag_ms_max: 0, render_time: Duration::ZERO, pull_time: Duration::ZERO, scene_time: Duration::ZERO, end_time: Duration::ZERO, present_time: Duration::ZERO, frame_time: Duration::ZERO, enabled: std::env::var_os("WINLIGHT_STATS").is_some() }
     }
 }
 
 impl Stats {
+    /// Cuánto esperó en la cola la tecla que se está atendiendo (desde que se pulsó).
+    fn input_lag(&mut self) {
+        let lag = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
+        self.keys += 1;
+        self.lag_ms_sum = self.lag_ms_sum.saturating_add(lag);
+        self.lag_ms_max = self.lag_ms_max.max(lag);
+    }
+
     fn maybe_log(&mut self) {
         let secs = self.since.elapsed().as_secs_f32();
         if !self.enabled || secs < 4.0 {
             return;
         }
         log::log(format!(
-            "stats {secs:.1} s: {:.0} dibujos/s ({:.1} ms c/u: copia {:.1}, escena {:.1}, EndDraw {:.1}, Present {:.1}), {:.0} cuadros/s ({:.0} detrás del vidrio), {:.0} pasos/s",
+            "esperas: inactivo {}, retrazo {}, swap chain {}",
+            WAITS[0].swap(0, Ordering::Relaxed),
+            WAITS[1].swap(0, Ordering::Relaxed),
+            WAITS[2].swap(0, Ordering::Relaxed)
+        ));
+        if self.keys > 0 {
+            log::log(format!(
+                "teclado: {} mensajes, espera media {:.0} ms, máxima {} ms",
+                self.keys,
+                self.lag_ms_sum as f32 / self.keys as f32,
+                self.lag_ms_max
+            ));
+        }
+        log::log(format!(
+            "stats {secs:.1} s: {:.0} dibujos/s ({:.1} ms c/u: copia {:.1}, escena {:.1}, EndDraw {:.1}, Present {:.1}), {} reintentos, {:.0} cuadros/s ({:.1} ms c/u, {:.0} detrás del vidrio), {:.0} pasos/s",
             self.renders as f32 / secs,
             self.render_time.as_secs_f32() * 1000.0 / self.renders.max(1) as f32,
             self.pull_time.as_secs_f32() * 1000.0 / self.renders.max(1) as f32,
             self.scene_time.as_secs_f32() * 1000.0 / self.renders.max(1) as f32,
             self.end_time.as_secs_f32() * 1000.0 / self.renders.max(1) as f32,
             self.present_time.as_secs_f32() * 1000.0 / self.renders.max(1) as f32,
+            self.retries,
             self.frames as f32 / secs,
+            self.frame_time.as_secs_f32() * 1000.0 / self.frames.max(1) as f32,
             self.relevant as f32 / secs,
             self.ticks as f32 / secs
         ));

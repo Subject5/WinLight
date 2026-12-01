@@ -75,8 +75,13 @@ impl DisplacementField {
     }
 }
 
+/// Escala con la que se codifica el desplazamiento (margen para que R y G queden dentro de 0..1).
+pub fn encode_scale(lens: &Lens) -> f32 {
+    2.0 * lens.max_shift.max(0.5) + 2.0
+}
+
 pub fn displacement_map(width: u32, height: u32, radius: f32, lens: &Lens) -> DisplacementField {
-    let scale = 2.0 * lens.max_shift.max(0.5) + 2.0; // margen para que R y G queden dentro de 0..1
+    let scale = encode_scale(lens);
     let (hw, hh) = (width as f32 / 2.0, height as f32 / 2.0);
     let bezel = lens.bezel.max(1.0);
 
@@ -226,6 +231,36 @@ mod tests {
         let f = displacement_map(64, 64, 32.0, &LENS);
         for p in &f.rgba {
             assert!((0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]));
+        }
+    }
+
+    /// Recorta un mapa alto como lo hace `material::Tall`: mitad superior de arriba, inferior de abajo.
+    fn cut<T: Copy>(tall: &[T], w: usize, tall_h: usize, h: usize) -> Vec<T> {
+        let top = h / 2;
+        let bottom = h - top;
+        let mut out = tall[..top * w].to_vec();
+        out.extend_from_slice(&tall[(tall_h - bottom) * w..tall_h * w]);
+        out
+    }
+
+    #[test]
+    fn tall_maps_cut_to_any_height_exactly() {
+        let (w, tall_h, radius) = (96u32, 300u32, 22.0);
+        let rim = Rim { light: [0.35, 1.0], px: 1.0, glow: 5.0, strength: 0.9 };
+        let tall_map = displacement_map(w, tall_h, radius, &LENS);
+        let tall_rim = rim_mask(w, tall_h, radius, &rim);
+        let tall_cov = coverage_mask(w, tall_h, radius);
+        for h in [44u32, 45, 60, 61, 77, 128, 299] {
+            let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+            let direct = displacement_map(w, h, radius, &LENS);
+            let c = cut(&tall_map.rgba, w as usize, tall_h as usize, h as usize);
+            assert!(c.iter().zip(&direct.rgba).all(|(a, b)| a.iter().zip(b).all(|(x, y)| close(*x, *y))), "refracción h={h}");
+            let direct = rim_mask(w, h, radius, &rim);
+            let c = cut(&tall_rim.alpha, w as usize, tall_h as usize, h as usize);
+            assert!(c.iter().zip(&direct.alpha).all(|(a, b)| close(*a, *b)), "brillo h={h}");
+            let direct = coverage_mask(w, h, radius);
+            let c = cut(&tall_cov.alpha, w as usize, tall_h as usize, h as usize);
+            assert!(c.iter().zip(&direct.alpha).all(|(a, b)| close(*a, *b)), "silueta h={h}");
         }
     }
 

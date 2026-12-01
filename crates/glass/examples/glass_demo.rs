@@ -291,7 +291,7 @@ impl App {
         let gpu = self.gpu.clone();
         let result = surface.draw(&gpu, |dc| self.draw_scene(dc, false));
         self.surface = Some(surface);
-        result?;
+        result?; // si el compositor estaba ocupado, el próximo cuadro lo reemplaza
 
         // modo --snapshot: el primer cuadro con fondo se guarda y la demo termina
         if let Some(path) = self.opts.snapshot.take() {

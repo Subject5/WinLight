@@ -59,6 +59,32 @@ en ~50%. La solución, en dos filtros:
 Resultado: con el fondo quieto, solo se redibuja por el cursor (2/s, 0,7 ms cada vez); el vidrio
 completo cuesta ~0,3 ms de GPU (`cargo run --release --example bench`).
 
+### Que escribir no se sienta lento
+
+- **Bucle de mensajes propio** (`app::run`). Windows entrega los mensajes *posteados* antes que el
+  teclado: una animación encadenada con `PostMessage` dejaba las teclas en cola hasta que terminaba
+  (~300 ms cada vez que el panel cambiaba de alto). Ahora cada vuelta atiende primero todo lo
+  pendiente y dibuja una sola vez, aunque hayan llegado varias teclas.
+- **Mapas sin regenerar** (`material::Tall`). Refracción, brillo y silueta se generan una vez
+  "altos" y, para cada alto del panel animado, se copian en la GPU la mitad superior y la inferior
+  (exacto: lo prueba `lens::tests::tall_maps_cut_to_any_height_exactly`). Un cuadro de animación
+  pasó de ~4 ms de CPU a 0,47 ms en total. Por eso el radio de las esquinas es fijo.
+- **`Present` sin bloquear**: swap chain con *frame latency waitable object* y
+  `DXGI_PRESENT_DO_NOT_WAIT`; el bucle espera el aviso de la swap chain junto con los mensajes.
+- **Ritmo de la animación**: `IDXGIOutput::WaitForVBlank` del monitor donde está abierta.
+  `DwmFlush` y `DCompositionWaitForCompositorClock` vuelven al instante mientras la app presenta
+  cuadros, y la animación giraba a ~1000 pasos por segundo.
+- **Un dibujo satisface cualquier pedido pendiente** (`render` borra `needs_render`). Si no, la
+  animación gastaba el turno de la swap chain, el pedido quedaba vivo y el bucle lo perseguía
+  (otra vez ~1000 vueltas por segundo, CPU >100%).
+- **Zona fija para el detector**: la ventana entera, no el alto animado del panel (si cambia la
+  zona, el detector se reinicia y siempre responde "cambió").
+
+Medido con teclado real y escritura continua: 108 pasos/s (pantalla de 100 Hz), ~25% de un núcleo,
+espera del teclado 0 ms de media. `Present` tarda 0,1 ms en uso real; los 15–30 ms que aparecían en
+pruebas automáticas eran por lanzar la ventana sin foco. Para medir: `WINLIGHT_STATS=1` registra
+dibujos, cuadros, pasos, esperas del bucle y "teclado: espera media / máxima".
+
 ## 3. Stack
 
 | Pieza | Elección |

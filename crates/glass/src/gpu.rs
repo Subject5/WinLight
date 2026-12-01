@@ -59,6 +59,8 @@ impl Gpu {
                 BufferCount: 3,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                // avisa cuándo acepta un cuadro nuevo: Present no bloquea (ver surface.rs)
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 ..Default::default()
             };
             factory.CreateSwapChainForComposition(&self.d3d, &desc, None)
@@ -130,6 +132,19 @@ impl Gpu {
                 .and_then(|a| a.GetDesc())
                 .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string())
                 .unwrap_or_default()
+        }
+    }
+}
+
+impl Gpu {
+    /// La salida de video (monitor) de esta tarjeta que muestra `monitor`, para esperar su retrazo
+    /// vertical (`IDXGIOutput::WaitForVBlank`): el ritmo fiable de "un paso por cuadro de pantalla".
+    pub fn output_for(&self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<IDXGIOutput> {
+        unsafe {
+            let adapter = self.dxgi.GetAdapter().ok()?;
+            (0..16)
+                .map_while(|i| adapter.EnumOutputs(i).ok())
+                .find(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor))
         }
     }
 }

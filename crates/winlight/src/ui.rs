@@ -28,10 +28,11 @@ pub fn max_panel_height() -> f32 {
     panel_height(MAX_ROWS)
 }
 
-/// Cápsula mientras solo está el campo; esquinas algo menores cuando crece con resultados.
-pub fn corner_radius(panel_h: f32) -> f32 {
-    let t = ((panel_h - FIELD_H) / 24.0).clamp(0.0, 1.0);
-    FIELD_H / 2.0 - 6.0 * t
+/// Cápsula mientras solo está el campo; el panel con resultados conserva las mismas esquinas.
+/// Un radio fijo deja que los mapas del vidrio se reutilicen mientras el panel crece (ver
+/// `winlight_glass::material`): con un radio que cambiara habría que regenerarlos en cada cuadro.
+pub fn corner_radius(_panel_h: f32) -> f32 {
+    FIELD_H / 2.0
 }
 
 /// Fila de resultados bajo la coordenada `y` (lógica, desde el borde superior del vidrio).
@@ -281,6 +282,6 @@ mod tests {
     fn capsule_when_empty() {
         assert_eq!(panel_height(0), FIELD_H);
         assert_eq!(corner_radius(FIELD_H), FIELD_H / 2.0);
-        assert!(corner_radius(panel_height(3)) < FIELD_H / 2.0);
+        assert_eq!(corner_radius(panel_height(3)), FIELD_H / 2.0);
     }
 }

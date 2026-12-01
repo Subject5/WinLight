@@ -42,6 +42,23 @@ fn main() -> Result<()> {
     let (w, h) = (760u32, 554u32);
     let glass = D2D_RECT_F { left: 40.0, top: 40.0, right: 720.0, bottom: 514.0 };
 
+    // generar los mapas en la CPU (pasa cada vez que el panel cambia de tamaño)
+    {
+        use winlight_glass::lens;
+        let lens_p = lens::Lens { bezel: 20.0, max_shift: 22.0, ior: 1.5 };
+        let rim = lens::Rim { light: [0.35, 1.0], px: 1.0, glow: 5.0, strength: 0.9 };
+        let t = Instant::now();
+        let _ = lens::displacement_map(680, 468, 26.0, &lens_p);
+        let a = t.elapsed();
+        let t = Instant::now();
+        let _ = lens::rim_mask(680, 468, 26.0, &rim);
+        let b = t.elapsed();
+        let t = Instant::now();
+        let _ = lens::coverage_mask(680, 468, 26.0);
+        let c = t.elapsed();
+        println!("mapas 680×468: refracción {a:.2?}, brillo {b:.2?}, silueta {c:.2?}");
+    }
+
     let base = GlassStyle { blur: 14.0, ..GlassStyle::light(1.0) };
     let variants: Vec<(&str, GlassStyle)> = vec![
         ("completo", base.clone()),
@@ -70,6 +87,28 @@ fn main() -> Result<()> {
         sync(&gpu, &target)?;
         let ms = start.elapsed().as_secs_f64() * 1000.0 / N as f64;
         println!("{name:<26} {ms:6.2} ms por cuadro");
+    }
+
+    // un alto distinto en cada cuadro, como cuando el panel crece al aparecer resultados
+    {
+        let style = GlassStyle { corner_radius: 30.0, ..base.clone() };
+        let target = gpu.offscreen_target(w, h)?;
+        let heights: Vec<f32> = (0..120).map(|i| 60.0 + (i as f32 * 3.4) % 408.0).collect();
+        let start = Instant::now();
+        for &gh in &heights {
+            unsafe {
+                gpu.dc.SetTarget(&target);
+                gpu.dc.BeginDraw();
+                gpu.dc.Clear(Some(&D2D1_COLOR_F::default()));
+                let g = D2D_RECT_F { bottom: 40.0 + gh, ..glass };
+                renderer.draw(&gpu.dc, &source, (300.0, 200.0), g, &style)?;
+                gpu.dc.EndDraw(None, None)?;
+                gpu.dc.SetTarget(None);
+            }
+        }
+        sync(&gpu, &target)?;
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / heights.len() as f64;
+        println!("{:<26} {ms:6.2} ms por cuadro", "alto cambiando (animación)");
     }
 
     // con la pantalla en vivo: copiar cada cuadro capturado y dibujar
