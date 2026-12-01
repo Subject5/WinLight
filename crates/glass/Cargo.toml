@@ -1,0 +1,10 @@
+[package]
+name = "winlight-glass"
+description = "Material Liquid Glass para Windows: refracción del escritorio en vivo con Direct2D"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+windows.workspace = true
+windows-numerics.workspace = true

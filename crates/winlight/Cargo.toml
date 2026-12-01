@@ -1,0 +1,11 @@
+[package]
+name = "winlight"
+description = "Spotlight nativo para Windows con material Liquid Glass"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+winlight-glass = { path = "../glass" }
+windows.workspace = true
+windows-numerics.workspace = true
