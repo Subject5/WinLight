@@ -14,18 +14,50 @@ pub const FIELD_H: f32 = 60.0;
 pub const ROW_H: f32 = 46.0;
 pub const HEADER_H: f32 = 30.0;
 pub const LIST_PAD: f32 = 8.0;
-pub const MAX_ROWS: usize = 8;
+/// Lo más que puede llegar a mostrar `providers::results`: calculadora, mejor resultado, 4 apps,
+/// 2 páginas de Configuración y 2 filas de web, en 5 secciones.
+pub const MAX_ROWS: usize = 10;
+pub const MAX_SECTIONS: usize = 5;
 /// Margen transparente alrededor del vidrio, para la sombra.
 pub const SHADOW_PAD: f32 = 40.0;
 pub const ICON: f32 = 28.0;
 const PLACEHOLDER: &str = "Búsqueda con WinLight";
 
-pub fn panel_height(rows: usize) -> f32 {
-    if rows == 0 { FIELD_H } else { FIELD_H + LIST_PAD + HEADER_H + rows as f32 * ROW_H + LIST_PAD }
+/// Un renglón de la lista: el encabezado de una sección o un resultado (índice en `items`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slot {
+    Header(&'static str),
+    Row(usize),
+}
+
+/// Renglones con su borde superior (lógico, desde el borde superior del vidrio). Los resultados
+/// llegan ordenados por sección; cada sección nueva lleva su encabezado.
+pub fn layout(items: &[Item]) -> Vec<(f32, Slot)> {
+    let mut out = Vec::new();
+    let mut y = FIELD_H + LIST_PAD;
+    let mut section = "";
+    for (i, item) in items.iter().enumerate() {
+        if item.section != section {
+            section = item.section;
+            out.push((y, Slot::Header(section)));
+            y += HEADER_H;
+        }
+        out.push((y, Slot::Row(i)));
+        y += ROW_H;
+    }
+    out
+}
+
+pub fn panel_height(items: &[Item]) -> f32 {
+    match layout(items).last() {
+        None => FIELD_H,
+        Some((top, Slot::Row(_))) => top + ROW_H + LIST_PAD,
+        Some((top, Slot::Header(_))) => top + HEADER_H + LIST_PAD,
+    }
 }
 
 pub fn max_panel_height() -> f32 {
-    panel_height(MAX_ROWS)
+    FIELD_H + LIST_PAD + MAX_SECTIONS as f32 * HEADER_H + MAX_ROWS as f32 * ROW_H + LIST_PAD
 }
 
 /// Cápsula mientras solo está el campo; el panel con resultados conserva las mismas esquinas.
@@ -35,32 +67,46 @@ pub fn corner_radius(_panel_h: f32) -> f32 {
     FIELD_H / 2.0
 }
 
-/// Fila de resultados bajo la coordenada `y` (lógica, desde el borde superior del vidrio).
-pub fn row_at(y: f32, rows: usize) -> Option<usize> {
-    let top = FIELD_H + LIST_PAD + HEADER_H;
-    if y < top {
-        return None;
-    }
-    let i = ((y - top) / ROW_H) as usize;
-    (i < rows).then_some(i)
+/// Resultado bajo la coordenada `y` (lógica, desde el borde superior del vidrio).
+pub fn row_at(y: f32, items: &[Item]) -> Option<usize> {
+    layout(items).into_iter().find_map(|(top, slot)| match slot {
+        Slot::Row(i) if y >= top && y < top + ROW_H => Some(i),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
     /// Abrir una app de AppsFolder.
     App(String),
+    /// Abrir una URI: página de Configuración (`ms-settings:`), sitio o búsqueda web.
+    Open(String),
+    /// Copiar texto al portapapeles (el resultado de la calculadora).
+    Copy(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Icon {
+    /// El icono de la app (`Action::App`).
+    App,
+    /// Un glifo de Segoe Fluent Icons en un cuadrado redondeado.
+    Glyph(u16),
 }
 
 pub struct Item {
     pub title: String,
     pub subtitle: String,
     pub action: Action,
+    pub icon: Icon,
+    pub section: &'static str,
 }
 
 impl Item {
+    /// Id de la app cuyo icono hay que cargar, si corresponde.
     pub fn icon_id(&self) -> Option<&str> {
-        match &self.action {
-            Action::App(id) => Some(id),
+        match (&self.icon, &self.action) {
+            (Icon::App, Action::App(id)) => Some(id),
+            _ => None,
         }
     }
 }
@@ -68,7 +114,6 @@ impl Item {
 pub struct View<'a> {
     pub field: &'a TextField,
     pub caret_visible: bool,
-    pub section: &'a str,
     pub items: &'a [Item],
     pub icons: &'a [Option<ID2D1Bitmap1>],
     pub selected: usize,
@@ -84,6 +129,8 @@ pub struct Ui {
     title: IDWriteTextFormat,
     subtitle: IDWriteTextFormat,
     header: IDWriteTextFormat,
+    /// Glifo centrado dentro del cuadrado del icono.
+    badge: IDWriteTextFormat,
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -125,6 +172,11 @@ impl Ui {
             title: make("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL, 15.0, false)?,
             subtitle: make("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL, 12.5, true)?,
             header: make("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, false)?,
+            badge: {
+                let f = make("Segoe Fluent Icons", DWRITE_FONT_WEIGHT_NORMAL, 15.0, false)?;
+                unsafe { f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+                f
+            },
             dwrite,
             scale,
         })
@@ -155,6 +207,7 @@ impl Ui {
             let highlight = dc.CreateSolidColorBrush(&color(ar, ag, ab, if v.dark { 0.80 } else { 0.88 }), None)?;
             let on_accent = dc.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.97), None)?;
             let on_accent_dim = dc.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.75), None)?;
+            let on_accent_faint = dc.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.22), None)?;
 
             dc.PushAxisAlignedClip(&glass, D2D1_ANTIALIAS_MODE_ALIASED);
 
@@ -171,10 +224,10 @@ impl Ui {
                 let rect = D2D_RECT_F { left: text_left, ..field };
                 dc.DrawText(&utf16(PLACEHOLDER), &self.field, &rect, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
-            let layout = self.dwrite.CreateTextLayout(&utf16(text), &self.field, text_w, FIELD_H * s)?;
+            let text_layout = self.dwrite.CreateTextLayout(&utf16(text), &self.field, text_w, FIELD_H * s)?;
             if v.field.is_all_selected() {
                 let mut m = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut m)?;
+                text_layout.GetMetrics(&mut m)?;
                 let sel = D2D_RECT_F {
                     left: text_left + m.left,
                     top: mid - 15.0 * s,
@@ -183,11 +236,11 @@ impl Ui {
                 };
                 dc.FillRectangle(&sel, &selection);
             }
-            dc.DrawTextLayout(Vector2 { X: text_left, Y: field.top }, &layout, &primary, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc.DrawTextLayout(Vector2 { X: text_left, Y: field.top }, &text_layout, &primary, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             if v.caret_visible && !v.field.is_all_selected() {
                 let (mut x, mut y) = (0.0f32, 0.0f32);
                 let mut hit = DWRITE_HIT_TEST_METRICS::default();
-                layout.HitTestTextPosition(v.field.caret_utf16(), false, &mut x, &mut y, &mut hit)?;
+                text_layout.HitTestTextPosition(v.field.caret_utf16(), false, &mut x, &mut y, &mut hit)?;
                 let cx = (text_left + x).round() + 0.5 * s;
                 let caret = D2D_RECT_F { left: cx - s, top: mid - 13.0 * s, right: cx + s, bottom: mid + 13.0 * s };
                 dc.FillRectangle(&caret, &accent);
@@ -202,20 +255,27 @@ impl Ui {
                     bottom: field.bottom + 0.5 * s,
                 };
                 dc.FillRectangle(&sep, &faint);
-                let header = D2D_RECT_F {
-                    left: glass.left + 24.0 * s,
-                    top: field.bottom + LIST_PAD * s,
-                    right: glass.right - 24.0 * s,
-                    bottom: field.bottom + (LIST_PAD + HEADER_H) * s,
-                };
-                dc.DrawText(&utf16(v.section), &self.header, &header, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-                for (i, item) in v.items.iter().enumerate() {
-                    let top = header.bottom + i as f32 * ROW_H * s;
-                    let row = D2D_RECT_F { left: glass.left, top, right: glass.right, bottom: top + ROW_H * s };
-                    if row.top > glass.bottom {
+                for (top, slot) in layout(v.items) {
+                    let top = glass.top + top * s;
+                    if top > glass.bottom {
                         break;
                     }
+                    let i = match slot {
+                        Slot::Header(name) => {
+                            let header = D2D_RECT_F {
+                                left: glass.left + 24.0 * s,
+                                top,
+                                right: glass.right - 24.0 * s,
+                                bottom: top + HEADER_H * s,
+                            };
+                            dc.DrawText(&utf16(name), &self.header, &header, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            continue;
+                        }
+                        Slot::Row(i) => i,
+                    };
+                    let item = &v.items[i];
+                    let row = D2D_RECT_F { left: glass.left, top, right: glass.right, bottom: top + ROW_H * s };
                     let selected = i == v.selected;
                     if selected {
                         let r = 11.0 * s;
@@ -238,8 +298,10 @@ impl Ui {
                         right: row.left + (22.0 + ICON) * s,
                         bottom: icon_top + ICON * s,
                     };
-                    match v.icons.get(i).and_then(|b| b.as_ref()) {
-                        Some(bitmap) => dc.DrawBitmap(
+                    let (title_brush, sub_brush) = if selected { (&on_accent, &on_accent_dim) } else { (&primary, &secondary) };
+                    let badge = D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 7.0 * s, radiusY: 7.0 * s };
+                    match (item.icon, v.icons.get(i).and_then(|b| b.as_ref())) {
+                        (Icon::App, Some(bitmap)) => dc.DrawBitmap(
                             bitmap,
                             Some(&icon_rect),
                             1.0,
@@ -247,12 +309,12 @@ impl Ui {
                             None,
                             None,
                         ),
-                        None => {
-                            let r = 7.0 * s;
-                            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: r, radiusY: r }, &faint);
+                        (Icon::App, None) => dc.FillRoundedRectangle(&badge, &faint),
+                        (Icon::Glyph(g), _) => {
+                            dc.FillRoundedRectangle(&badge, if selected { &on_accent_faint } else { &faint });
+                            dc.DrawText(&[g], &self.badge, &icon_rect, title_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                         }
                     }
-                    let (title_brush, sub_brush) = if selected { (&on_accent, &on_accent_dim) } else { (&primary, &secondary) };
                     let title_rect = D2D_RECT_F { left: row.left + 62.0 * s, right: row.right - 150.0 * s, ..row };
                     dc.DrawText(&utf16(&item.title), &self.title, &title_rect, title_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                     let sub_rect = D2D_RECT_F { left: row.right - 170.0 * s, right: row.right - 24.0 * s, ..row };
@@ -269,19 +331,36 @@ impl Ui {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rows_map_back_to_indices() {
-        let top = FIELD_H + LIST_PAD + HEADER_H;
-        assert_eq!(row_at(top - 1.0, 3), None);
-        assert_eq!(row_at(top + 1.0, 3), Some(0));
-        assert_eq!(row_at(top + ROW_H * 2.5, 3), Some(2));
-        assert_eq!(row_at(top + ROW_H * 3.5, 3), None);
+    fn item(section: &'static str) -> Item {
+        Item { title: String::new(), subtitle: String::new(), action: Action::Copy(String::new()), icon: Icon::Glyph(0), section }
     }
 
     #[test]
-    fn capsule_when_empty() {
-        assert_eq!(panel_height(0), FIELD_H);
+    fn headers_open_each_section() {
+        let items = [item("A"), item("A"), item("B")];
+        let slots: Vec<Slot> = layout(&items).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(slots, [Slot::Header("A"), Slot::Row(0), Slot::Row(1), Slot::Header("B"), Slot::Row(2)]);
+        assert_eq!(panel_height(&items), FIELD_H + LIST_PAD + 2.0 * HEADER_H + 3.0 * ROW_H + LIST_PAD);
+    }
+
+    #[test]
+    fn rows_map_back_to_indices() {
+        let items = [item("A"), item("B")];
+        let first = FIELD_H + LIST_PAD + HEADER_H;
+        assert_eq!(row_at(first - 1.0, &items), None); // encabezado
+        assert_eq!(row_at(first + 1.0, &items), Some(0));
+        let second = first + ROW_H + HEADER_H;
+        assert_eq!(row_at(second - 1.0, &items), None); // encabezado de B
+        assert_eq!(row_at(second + 1.0, &items), Some(1));
+        assert_eq!(row_at(second + ROW_H + 1.0, &items), None);
+    }
+
+    #[test]
+    fn capsule_when_empty_and_max_fits() {
+        assert_eq!(panel_height(&[]), FIELD_H);
         assert_eq!(corner_radius(FIELD_H), FIELD_H / 2.0);
-        assert_eq!(corner_radius(panel_height(3)), FIELD_H / 2.0);
+        let full: Vec<Item> = (0..MAX_ROWS).map(|i| item(["A", "B", "C", "D", "E"][i % MAX_SECTIONS])).collect();
+        let sorted: Vec<Item> = { let mut v = full; v.sort_by_key(|i| i.section); v };
+        assert!(panel_height(&sorted) <= max_panel_height());
     }
 }

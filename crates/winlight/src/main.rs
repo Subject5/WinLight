@@ -12,6 +12,7 @@ mod app;
 mod apps;
 mod icons;
 mod log;
+mod providers;
 mod search;
 mod textfield;
 mod tray;

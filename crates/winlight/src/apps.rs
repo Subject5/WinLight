@@ -64,7 +64,12 @@ pub fn enumerate() -> Result<Vec<AppEntry>> {
 }
 
 pub fn launch(id: &str) -> Result<()> {
-    let target = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+    open(&format!("shell:AppsFolder\\{id}"))
+}
+
+/// Abre lo que el shell sepa abrir: `shell:AppsFolder\…`, `ms-settings:…`, `https://…`.
+pub fn open(target: &str) -> Result<()> {
+    let target = HSTRING::from(target);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         lpVerb: w!("open"),

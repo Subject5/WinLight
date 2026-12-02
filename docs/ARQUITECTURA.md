@@ -119,7 +119,9 @@ WinLight/
 │     ├─ src/ui.rs            medidas y dibujo del campo y la lista
 │     ├─ src/search.rs        coincidencia y puntuación (con tests)
 │     ├─ src/textfield.rs     edición de una línea (con tests)
-│     ├─ src/apps.rs          apps instaladas (AppsFolder) y abrirlas
+│     ├─ src/apps.rs          apps instaladas (AppsFolder) y abrir cualquier URI
+│     ├─ src/providers/       resultados por sección: calc (calculadora), settings (Configuración),
+│     │                       web, usage (lo más usado y lo elegido por búsqueda)
 │     ├─ src/icons.rs         iconos en un hilo aparte
 │     └─ src/tray.rs          icono de la bandeja
 └─ docs/
@@ -132,7 +134,7 @@ WinLight/
 | M0 ✅ | Toolchain + workspace + ventana vacía con hotkey | Alt+Espacio muestra/oculta una ventana |
 | M1 ✅ | **Liquid Glass demo** | Una ventana redondeada arrastrable que refracta el escritorio en vivo (`crates/glass`, `examples/glass_demo.rs`) |
 | M2 ✅ | UI de Spotlight | Campo de búsqueda, lista de resultados, teclado (↑ ↓ Enter Esc), animación abrir/cerrar, bandeja; se adelantó la búsqueda de **apps** |
-| M3 | Proveedores | Calculadora, páginas de Configuración (`ms-settings:`), búsqueda web, apps más usadas primero |
+| M3 ✅ | Proveedores | Calculadora, páginas de Configuración (`ms-settings:`), búsqueda web, lo más usado y lo elegido por búsqueda primero (`crates/winlight/src/providers/`) |
 | M4 | Archivos | Resultados del índice de Windows Search |
 | M5 | Pulido | DPI/multimonitor, IME (japonés/coreano/chino), claro/oscuro, inicio con Windows, bandeja, instalador |
 

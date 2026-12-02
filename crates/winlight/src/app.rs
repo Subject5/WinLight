@@ -40,7 +40,7 @@ use winlight_glass::{GlassRenderer, GlassStyle, snapshot};
 use crate::apps::{self, AppIndex};
 use crate::icons::{self, IconLoader, IconPixels};
 use crate::log;
-use crate::search::{Query, score};
+use crate::providers::{self, calc::Separators, usage::Usage};
 use crate::textfield::TextField;
 use crate::tray::{self, Tray};
 use crate::ui::{self, Action, Item, Ui, View};
@@ -140,6 +140,10 @@ struct App {
     tray: Option<Tray>,
     stats: Stats,
     detector: ChangeDetector,
+    /// Qué se abre más y qué se eligió para cada búsqueda.
+    usage: Usage,
+    /// Separadores decimal y de miles del sistema (para la calculadora).
+    separators: Separators,
     /// Salida de video del monitor donde está abierta (para esperar su retrazo vertical).
     output: Option<IDXGIOutput>,
     taskbar_created: u32,
@@ -420,6 +424,8 @@ impl App {
             tray: None,
             stats: Stats::default(),
             detector: ChangeDetector::default(),
+            usage: Usage::load(),
+            separators: system_separators(),
             output: None,
             taskbar_created,
             opts,
@@ -705,23 +711,11 @@ impl App {
     // ---------------------------------------------------------------- resultados
 
     fn update_results(&mut self) {
-        let q = Query::new(self.field.text());
-        self.items.clear();
-        if !q.is_empty() {
-            let apps = self.apps.snapshot();
-            let mut scored: Vec<_> =
-                apps.iter().filter_map(|a| score(&q, &a.key).map(|s| (s, a))).collect();
-            scored.sort_by(|a, b| {
-                b.0.cmp(&a.0).then(a.1.key.len().cmp(&b.1.key.len())).then_with(|| a.1.name.cmp(&b.1.name))
-            });
-            self.items = scored
-                .into_iter()
-                .take(ui::MAX_ROWS)
-                .map(|(_, a)| Item { title: a.name.clone(), subtitle: "Aplicación".into(), action: Action::App(a.id.clone()) })
-                .collect();
-        }
+        let apps = self.apps.snapshot();
+        let ctx = providers::Context { apps: &apps, usage: &self.usage, separators: self.separators };
+        self.items = providers::results(self.field.text(), &ctx);
         self.selected = 0;
-        self.target_h = ui::panel_height(self.items.len());
+        self.target_h = ui::panel_height(&self.items);
         if self.panel_h != self.target_h && self.visible {
             self.start_ticking();
         }
@@ -730,16 +724,23 @@ impl App {
     fn activate(&mut self) {
         let Some(item) = self.items.get(self.selected) else { return };
         let action = item.action.clone();
+        if let Some(key) = providers::usage_key(&action) {
+            self.usage.record(self.field.text(), &key);
+        }
+        if let Action::Copy(text) = &action {
+            set_clipboard_text(self.hwnd, text);
+        }
         self.hide(false);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-        match action {
-            Action::App(id) => {
-                if let Err(e) = apps::launch(&id) {
-                    log::log(format!("no se pudo abrir {id}: {e}"));
-                }
-            }
+        let result = match &action {
+            Action::App(id) => apps::launch(id),
+            Action::Open(uri) => apps::open(uri),
+            Action::Copy(_) => Ok(()),
+        };
+        if let Err(e) = result {
+            log::log(format!("no se pudo abrir {action:?}: {e}"));
         }
     }
 
@@ -870,7 +871,6 @@ impl App {
         let view = View {
             field: &self.field,
             caret_visible: self.caret_on,
-            section: "Aplicaciones",
             items: &self.items,
             icons,
             selected: self.selected,
@@ -1118,7 +1118,7 @@ impl App {
                     self.last_mouse = pos;
                     let (_, gy, inside) = self.to_glass(lp);
                     if !first && inside {
-                        if let Some(i) = ui::row_at(gy, self.items.len()) {
+                        if let Some(i) = ui::row_at(gy, &self.items) {
                             if i != self.selected {
                                 self.selected = i;
                                 self.render();
@@ -1132,7 +1132,7 @@ impl App {
                 let (_, gy, inside) = self.to_glass(lp);
                 if !inside {
                     self.hide(true);
-                } else if let Some(i) = ui::row_at(gy, self.items.len()) {
+                } else if let Some(i) = ui::row_at(gy, &self.items) {
                     self.selected = i;
                     self.activate();
                 }
@@ -1242,4 +1242,15 @@ impl Stats {
         ));
         *self = Self::default();
     }
+}
+
+/// Separadores decimal y de miles de la configuración regional del usuario.
+fn system_separators() -> Separators {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL, LOCALE_STHOUSAND};
+    let read = |kind: u32, fallback: char| -> char {
+        let mut buf = [0u16; 8];
+        let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), kind, Some(&mut buf)) };
+        if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]).chars().next().unwrap_or(fallback) } else { fallback }
+    };
+    Separators { decimal: read(LOCALE_SDECIMAL, '.'), thousands: read(LOCALE_STHOUSAND, ',') }
 }

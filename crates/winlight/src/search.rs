@@ -46,10 +46,6 @@ impl Key {
         }
         Self { chars, starts }
     }
-
-    pub fn len(&self) -> usize {
-        self.chars.len()
-    }
 }
 
 /// Lo que escribió el usuario, normalizado.

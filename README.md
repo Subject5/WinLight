@@ -20,11 +20,20 @@ cargo run --release -p winlight
 Queda en segundo plano (icono en la bandeja del sistema). **Alt+Espacio** abre la búsqueda en el monitor
 del ratón; si otro programa ya usa ese atajo (por ejemplo PowerToys Run), se usa **Ctrl+Alt+Espacio**.
 
+Qué encuentra (en secciones, como en el Mac):
+
+- **Calculadora**: `15*3+2`, `(1,5+2)^2`, `raiz(2)`, `20% * 150`, `2pi`, `5!`. Enter copia el resultado.
+- **Mejor resultado**, **Aplicaciones** (apps de escritorio y de la Store) y **Configuración**
+  (páginas de Configuración de Windows: "pantalla", "wifi", "modo oscuro", "desinstalar"...).
+  Sin importar mayúsculas ni tildes; "vsc" encuentra Visual Studio Code.
+- **Web**: "Buscar en la web" siempre; si escribes una dirección (`github.com`), "Abrir".
+- **Aprende**: lo que más abres sube, y lo que elegiste para una búsqueda vuelve a salir primero con
+  esa misma búsqueda (se guarda en `%LOCALAPPDATA%\WinLight\uso.txt`).
+
 | Tecla | Acción |
 |---|---|
-| escribir | busca entre las apps instaladas (sin importar mayúsculas ni tildes; "vsc" encuentra Visual Studio Code) |
 | ↑ / ↓ | elegir resultado (también con el ratón) |
-| Enter / clic | abrir |
+| Enter / clic | abrir (o copiar, en la calculadora) |
 | Esc | borrar la búsqueda; con el campo vacío, cerrar |
 | Ctrl+A / Ctrl+C / Ctrl+V | seleccionar todo / copiar / pegar |
 | clic fuera, Alt+Tab | cerrar |
