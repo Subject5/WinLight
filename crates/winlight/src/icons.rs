@@ -17,10 +17,11 @@ pub struct IconPixels {
     pub bgra: Vec<u8>,
 }
 
-/// Carga el icono de una app de AppsFolder en este hilo (COM inicializado).
-pub fn load_icon(app_id: &str, size: u32) -> Result<IconPixels> {
+/// Carga el icono que el shell da para `parsing_name` (una ruta, o `shell:AppsFolder\<id>` para una
+/// app), en este hilo (COM inicializado).
+pub fn load_icon(parsing_name: &str, size: u32) -> Result<IconPixels> {
     unsafe {
-        let path = HSTRING::from(format!("shell:AppsFolder\\{app_id}"));
+        let path = HSTRING::from(parsing_name);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None)?;
         let size_i = size as i32;
         let hbm = factory.GetImage(SIZE { cx: size_i, cy: size_i }, SIIGBF_ICONONLY)?;

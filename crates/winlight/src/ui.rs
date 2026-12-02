@@ -17,7 +17,7 @@ pub const LIST_PAD: f32 = 8.0;
 /// Lo más que puede llegar a mostrar `providers::results`: calculadora, mejor resultado, 4 apps,
 /// 2 páginas de Configuración y 2 filas de web, en 5 secciones.
 pub const MAX_ROWS: usize = 10;
-pub const MAX_SECTIONS: usize = 5;
+pub const MAX_SECTIONS: usize = 7;
 /// Margen transparente alrededor del vidrio, para la sombra.
 pub const SHADOW_PAD: f32 = 40.0;
 pub const ICON: f32 = 28.0;
@@ -56,8 +56,16 @@ pub fn panel_height(items: &[Item]) -> f32 {
     }
 }
 
-pub fn max_panel_height() -> f32 {
-    FIELD_H + LIST_PAD + MAX_SECTIONS as f32 * HEADER_H + MAX_ROWS as f32 * ROW_H + LIST_PAD
+/// Alto máximo del panel con `rows` filas como mucho (y todas las secciones posibles).
+pub fn max_panel_height(rows: usize) -> f32 {
+    FIELD_H + LIST_PAD + MAX_SECTIONS as f32 * HEADER_H + rows as f32 * ROW_H + LIST_PAD
+}
+
+/// Cuántas filas caben en un monitor de `available_h` px lógicos de alto útil: el panel no pasa del
+/// 72 % (abre a un quinto de la altura y deja aire abajo). Entre 4 y `MAX_ROWS`.
+pub fn rows_that_fit(available_h: f32) -> usize {
+    let room = available_h * 0.72 - (FIELD_H + 2.0 * LIST_PAD + MAX_SECTIONS as f32 * HEADER_H);
+    ((room / ROW_H).floor().max(0.0) as usize).clamp(4, MAX_ROWS)
 }
 
 /// Cápsula mientras solo está el campo; el panel con resultados conserva las mismas esquinas.
@@ -83,12 +91,15 @@ pub enum Action {
     Open(String),
     /// Copiar texto al portapapeles (el resultado de la calculadora).
     Copy(String),
+    /// Un archivo o carpeta: Enter lo abre, Ctrl+Enter lo muestra en el Explorador.
+    File(String),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Icon {
-    /// El icono de la app (`Action::App`).
-    App,
+    /// El icono que da el shell para este "nombre analizable": una ruta de archivo o
+    /// `shell:AppsFolder\<id>` para una app.
+    Shell(String),
     /// Un glifo de Segoe Fluent Icons en un cuadrado redondeado.
     Glyph(u16),
 }
@@ -102,11 +113,11 @@ pub struct Item {
 }
 
 impl Item {
-    /// Id de la app cuyo icono hay que cargar, si corresponde.
+    /// Nombre analizable cuyo icono hay que pedirle al shell, si corresponde.
     pub fn icon_id(&self) -> Option<&str> {
-        match (&self.icon, &self.action) {
-            (Icon::App, Action::App(id)) => Some(id),
-            _ => None,
+        match &self.icon {
+            Icon::Shell(name) => Some(name),
+            Icon::Glyph(_) => None,
         }
     }
 }
@@ -300,8 +311,8 @@ impl Ui {
                     };
                     let (title_brush, sub_brush) = if selected { (&on_accent, &on_accent_dim) } else { (&primary, &secondary) };
                     let badge = D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 7.0 * s, radiusY: 7.0 * s };
-                    match (item.icon, v.icons.get(i).and_then(|b| b.as_ref())) {
-                        (Icon::App, Some(bitmap)) => dc.DrawBitmap(
+                    match (&item.icon, v.icons.get(i).and_then(|b| b.as_ref())) {
+                        (Icon::Shell(_), Some(bitmap)) => dc.DrawBitmap(
                             bitmap,
                             Some(&icon_rect),
                             1.0,
@@ -309,8 +320,8 @@ impl Ui {
                             None,
                             None,
                         ),
-                        (Icon::App, None) => dc.FillRoundedRectangle(&badge, &faint),
-                        (Icon::Glyph(g), _) => {
+                        (Icon::Shell(_), None) => dc.FillRoundedRectangle(&badge, &faint),
+                        (&Icon::Glyph(g), _) => {
                             dc.FillRoundedRectangle(&badge, if selected { &on_accent_faint } else { &faint });
                             dc.DrawText(&[g], &self.badge, &icon_rect, title_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                         }
@@ -359,8 +370,12 @@ mod tests {
     fn capsule_when_empty_and_max_fits() {
         assert_eq!(panel_height(&[]), FIELD_H);
         assert_eq!(corner_radius(FIELD_H), FIELD_H / 2.0);
-        let full: Vec<Item> = (0..MAX_ROWS).map(|i| item(["A", "B", "C", "D", "E"][i % MAX_SECTIONS])).collect();
+        let full: Vec<Item> = (0..MAX_ROWS).map(|i| item(["A", "B", "C", "D", "E", "F", "G"][i % MAX_SECTIONS])).collect();
         let sorted: Vec<Item> = { let mut v = full; v.sort_by_key(|i| i.section); v };
-        assert!(panel_height(&sorted) <= max_panel_height());
+        assert!(panel_height(&sorted) <= max_panel_height(MAX_ROWS));
+        assert_eq!(rows_that_fit(2000.0), MAX_ROWS);
+        assert_eq!(rows_that_fit(500.0), 4);
+        // 1080p al 100 % (área útil ~1032): el panel lleno cabe en el 72 %
+        assert!(max_panel_height(rows_that_fit(1032.0)) <= 1032.0 * 0.72);
     }
 }

@@ -26,6 +26,9 @@ Qué encuentra (en secciones, como en el Mac):
 - **Mejor resultado**, **Aplicaciones** (apps de escritorio y de la Store) y **Configuración**
   (páginas de Configuración de Windows: "pantalla", "wifi", "modo oscuro", "desinstalar"...).
   Sin importar mayúsculas ni tildes; "vsc" encuentra Visual Studio Code.
+- **Documentos** y **Carpetas** del índice de Windows Search (lo mismo que encuentra el Explorador;
+  se puede ampliar en Configuración > Privacidad y seguridad > Buscar en Windows).
+  Enter abre; **Ctrl+Enter** lo muestra en el Explorador.
 - **Web**: "Buscar en la web" siempre; si escribes una dirección (`github.com`), "Abrir".
 - **Aprende**: lo que más abres sube, y lo que elegiste para una búsqueda vuelve a salir primero con
   esa misma búsqueda (se guarda en `%LOCALAPPDATA%\WinLight\uso.txt`).
@@ -42,7 +45,8 @@ Para salir: clic derecho en el icono de la bandeja → Salir. Registro en `%LOCA
 (con la variable de entorno `WINLIGHT_STATS=1`, además, estadísticas de dibujo cada ~4 s).
 
 Modo de prueba (sin atajo ni bandeja): `winlight --snapshot salida.png --query "code" [--pattern] [--dark|--light]`
-abre, busca, guarda un PNG y sale.
+abre, busca, guarda un PNG y sale. `winlight --find "texto"` consulta solo el índice de archivos y
+anota los resultados en el registro.
 
 ## Demo del vidrio
 

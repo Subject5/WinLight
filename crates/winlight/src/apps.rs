@@ -67,13 +67,24 @@ pub fn launch(id: &str) -> Result<()> {
     open(&format!("shell:AppsFolder\\{id}"))
 }
 
-/// Abre lo que el shell sepa abrir: `shell:AppsFolder\…`, `ms-settings:…`, `https://…`.
+/// Abre lo que el shell sepa abrir: `shell:AppsFolder\…`, `ms-settings:…`, `https://…`, un archivo.
 pub fn open(target: &str) -> Result<()> {
-    let target = HSTRING::from(target);
+    execute(target, None)
+}
+
+/// Muestra el archivo o carpeta seleccionado en una ventana del Explorador.
+pub fn reveal(path: &str) -> Result<()> {
+    execute("explorer.exe", Some(&format!("/select,\"{path}\"")))
+}
+
+fn execute(file: &str, parameters: Option<&str>) -> Result<()> {
+    let file = HSTRING::from(file);
+    let parameters = parameters.map(HSTRING::from);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         lpVerb: w!("open"),
-        lpFile: PCWSTR(target.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: parameters.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

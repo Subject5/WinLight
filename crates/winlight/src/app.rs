@@ -40,7 +40,9 @@ use winlight_glass::{GlassRenderer, GlassStyle, snapshot};
 use crate::apps::{self, AppIndex};
 use crate::icons::{self, IconLoader, IconPixels};
 use crate::log;
+use crate::files::{FileHit, FileSearch};
 use crate::providers::{self, calc::Separators, usage::Usage};
+use crate::search::{Key, Query, score};
 use crate::textfield::TextField;
 use crate::tray::{self, Tray};
 use crate::ui::{self, Action, Item, Ui, View};
@@ -51,6 +53,8 @@ const WM_APP_APPS: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 5;
 /// Otra instancia pide que esta se muestre.
 const WM_APP_SHOW: u32 = WM_APP + 6;
+/// Llegaron resultados del índice de archivos.
+const WM_APP_FILES: u32 = WM_APP + 7;
 const WINDOW_CLASS: PCWSTR = w!("WinLightWindow");
 const HOTKEY_ID: i32 = 1;
 const TIMER_CARET: usize = 1;
@@ -67,6 +71,8 @@ pub struct Options {
     /// Modo de prueba: abrir, escribir `query`, guardar PNG y salir.
     snapshot: Option<String>,
     query: Option<String>,
+    /// Diagnóstico: consultar el índice de archivos, registrar los resultados y salir.
+    find: Option<String>,
     dark: Option<bool>,
 }
 
@@ -80,6 +86,7 @@ impl Options {
                 "--show" => o.show = true,
                 "--snapshot" => o.snapshot = args.next(),
                 "--query" => o.query = args.next(),
+                "--find" => o.find = args.next(),
                 "--dark" => o.dark = Some(true),
                 "--light" => o.dark = Some(false),
                 other => log::log(format!("opción desconocida: {other}")),
@@ -144,6 +151,12 @@ struct App {
     usage: Usage,
     /// Separadores decimal y de miles del sistema (para la calculadora).
     separators: Separators,
+    /// Búsqueda en el índice de archivos (en otro hilo), lo último que llegó y el número del último pedido.
+    files: FileSearch,
+    file_hits: Vec<FileHit>,
+    file_seq: u64,
+    /// Cuántas filas caben en el monitor donde está abierta.
+    max_rows: usize,
     /// Salida de video del monitor donde está abierta (para esperar su retrazo vertical).
     output: Option<IDXGIOutput>,
     taskbar_created: u32,
@@ -171,6 +184,19 @@ pub fn run(opts: Options) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    if let Some(text) = &opts.find {
+        let started = Instant::now();
+        match crate::files::search_blocking(text) {
+            Ok(hits) => {
+                log::log(format!("--find «{text}»: {} resultados en {} ms", hits.len(), started.elapsed().as_millis()));
+                for h in hits.iter().take(15) {
+                    log::log(format!("  {} {}", if h.is_dir { "[carpeta]" } else { "         " }, h.path));
+                }
+            }
+            Err(e) => log::log(format!("--find «{text}»: error {e}")),
+        }
+        return Ok(());
     }
     // una sola instancia (salvo en modo de prueba): la segunda le pide a la primera que se muestre
     let _instance = if opts.snapshot.is_none() {
@@ -294,10 +320,11 @@ fn monitor_scale(monitor: HMONITOR) -> f32 {
     dx as f32 / 96.0
 }
 
-fn window_size(scale: f32) -> (u32, u32) {
+/// La ventana: el panel en su alto máximo (con `max_rows` filas) más el margen de la sombra.
+fn window_size(scale: f32, max_rows: usize) -> (u32, u32) {
     (
         ((ui::WIDTH + 2.0 * ui::SHADOW_PAD) * scale).round() as u32,
-        ((ui::max_panel_height() + 2.0 * ui::SHADOW_PAD) * scale).round() as u32,
+        ((ui::max_panel_height(max_rows) + 2.0 * ui::SHADOW_PAD) * scale).round() as u32,
     )
 }
 
@@ -426,6 +453,10 @@ impl App {
             detector: ChangeDetector::default(),
             usage: Usage::load(),
             separators: system_separators(),
+            files: FileSearch::new(move || post(raw, WM_APP_FILES)),
+            file_hits: Vec::new(),
+            file_seq: 0,
+            max_rows: ui::MAX_ROWS,
             output: None,
             taskbar_created,
             opts,
@@ -503,10 +534,15 @@ impl App {
             let _ = GetMonitorInfoW(monitor, &mut mi);
         }
         let work = mi.rcWork;
-        let (w, h) = window_size(scale);
+        // cuántas filas caben en este monitor (en un portátil al 150 % caben menos)
+        self.max_rows = ui::rows_that_fit((work.bottom - work.top) as f32 / scale);
+        let (w, h) = window_size(scale, self.max_rows);
         let pad = (ui::SHADOW_PAD * scale).round() as i32;
         let x = work.left + ((work.right - work.left) - w as i32) / 2;
-        let y = work.top + ((work.bottom - work.top) as f32 * 0.2) as i32 - pad;
+        // a un quinto de la altura, sin que el panel lleno se salga por abajo
+        let y = (work.top + ((work.bottom - work.top) as f32 * 0.2) as i32 - pad)
+            .min(work.bottom - h as i32)
+            .max(work.top - pad);
         unsafe {
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w as i32, h as i32, SWP_NOACTIVATE)?;
         }
@@ -612,7 +648,7 @@ impl App {
     /// Centro de la animación de escala: el centro del campo de búsqueda.
     fn scale_center(&self) -> (f32, f32) {
         let s = self.ui.scale();
-        let (w, _) = window_size(s);
+        let (w, _) = window_size(s, self.max_rows);
         (w as f32 / 2.0, (ui::SHADOW_PAD + ui::FIELD_H / 2.0) * s)
     }
 
@@ -710,18 +746,46 @@ impl App {
 
     // ---------------------------------------------------------------- resultados
 
+    /// Cambió lo escrito: pide los archivos al índice (llegan después, con `WM_APP_FILES`) y arma la
+    /// lista ya con lo que hay. Mientras tanto se conservan los archivos anteriores que todavía
+    /// coinciden, para que la lista no salte.
     fn update_results(&mut self) {
+        self.file_seq += 1;
+        let text = self.field.text().to_string();
+        if text.trim().is_empty() {
+            self.file_hits.clear();
+        } else {
+            self.files.request(self.file_seq, &text);
+            let q = Query::new(&text);
+            self.file_hits.retain(|h| score(&q, &Key::new(&h.name)).is_some());
+        }
+        self.rebuild_items(false);
+    }
+
+    /// Arma la lista con lo que hay. `keep_selection`: si el elegido sigue en la lista, sigue elegido
+    /// (los archivos que llegan tarde no deben mover la selección bajo el dedo).
+    fn rebuild_items(&mut self, keep_selection: bool) {
+        let previous = keep_selection.then(|| self.items.get(self.selected).map(|i| (i.title.clone(), i.section))).flatten();
         let apps = self.apps.snapshot();
-        let ctx = providers::Context { apps: &apps, usage: &self.usage, separators: self.separators };
+        let ctx = providers::Context {
+            apps: &apps,
+            files: &self.file_hits,
+            usage: &self.usage,
+            separators: self.separators,
+            max_rows: self.max_rows,
+        };
         self.items = providers::results(self.field.text(), &ctx);
-        self.selected = 0;
+        self.selected = previous
+            .and_then(|(title, section)| self.items.iter().position(|i| i.title == title && i.section == section))
+            .unwrap_or(0);
         self.target_h = ui::panel_height(&self.items);
         if self.panel_h != self.target_h && self.visible {
             self.start_ticking();
         }
     }
 
-    fn activate(&mut self) {
+    /// Abre lo elegido. `reveal` (Ctrl+Enter): un archivo o carpeta se muestra en el Explorador.
+    fn activate(&mut self, reveal: bool) {
         let Some(item) = self.items.get(self.selected) else { return };
         let action = item.action.clone();
         if let Some(key) = providers::usage_key(&action) {
@@ -738,6 +802,8 @@ impl App {
             Action::App(id) => apps::launch(id),
             Action::Open(uri) => apps::open(uri),
             Action::Copy(_) => Ok(()),
+            Action::File(path) if reveal => apps::reveal(path),
+            Action::File(path) => apps::open(path),
         };
         if let Err(e) = result {
             log::log(format!("no se pudo abrir {action:?}: {e}"));
@@ -889,6 +955,12 @@ impl App {
             self.field.insert(&q);
         }
         self.update_results();
+        // los archivos, en este hilo (en uso normal llegan después, desde el hilo de búsqueda)
+        match crate::files::search_blocking(self.field.text()) {
+            Ok(hits) => self.file_hits = hits,
+            Err(e) => log::log(format!("índice de archivos: {e}")),
+        }
+        self.rebuild_items(false);
         self.panel_h = self.target_h;
         self.caret_on = true;
         let size = self.icon_size();
@@ -902,7 +974,7 @@ impl App {
             }
         }
         let icons = self.resolve_icons();
-        let (w, h) = window_size(self.ui.scale());
+        let (w, h) = window_size(self.ui.scale(), self.max_rows);
         let gpu = self.gpu.clone();
         let bitmap = draw_offscreen(&gpu, w, h, |dc| self.draw(dc, &icons, true))?;
         let path = self.opts.snapshot.clone().unwrap_or_default();
@@ -939,7 +1011,7 @@ impl App {
                     self.hide(true);
                 }
             }
-            VK_RETURN => self.activate(),
+            VK_RETURN => self.activate(ctrl),
             VK_UP => {
                 self.selected = self.selected.saturating_sub(1);
                 self.invalidate();
@@ -1058,6 +1130,17 @@ impl App {
                 self.render();
                 done
             }
+            WM_APP_FILES => {
+                // solo sirve la respuesta al último pedido (lo escrito pudo cambiar mientras tanto)
+                if let Some((seq, hits)) = self.files.take() {
+                    if seq == self.file_seq && self.visible {
+                        self.file_hits = hits;
+                        self.rebuild_items(true);
+                        self.invalidate();
+                    }
+                }
+                done
+            }
             WM_APP_APPS => {
                 if self.visible {
                     self.update_results();
@@ -1134,7 +1217,7 @@ impl App {
                     self.hide(true);
                 } else if let Some(i) = ui::row_at(gy, &self.items) {
                     self.selected = i;
-                    self.activate();
+                    self.activate(false);
                 }
                 done
             }
